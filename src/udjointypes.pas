@@ -89,6 +89,7 @@ type
     Length: UInt16;
     MaximumLength: UInt16;
     Buffer: WideString;
+    HasBuffer: Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -114,6 +115,7 @@ type
     ulValueType: UInt32;
     cbValueData: UInt32;
     pValueData: PByte;
+    HasKeyPath, HasValueName: Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -126,6 +128,7 @@ type
     ulRootKeyId: UInt32;
     cElements: UInt32;
     pElements: POP_POLICY_ELEMENT;
+    HasSource: Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -173,6 +176,7 @@ type
     dc_flags: TDS_FLAGS;
     dc_site_name: WideString;
     client_site_name: WideString;
+    HasString: array[0..5] of Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -190,6 +194,7 @@ type
     DnsDomainInfo: TODJ_POLICY_DNS_DOMAIN_INFO;
     DcInfo: TDOMAIN_CONTROLLER_INFO;
     Options: UInt32;
+    HasString: array[0..2] of Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -203,6 +208,7 @@ type
   TOP_JOINPROV3_PART = object
     Rid: UInt32;
     lpSid: WideString;
+    HasSid: Boolean;
 
     procedure NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
     procedure NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32 = NDR_ScalarBuffer);
@@ -377,25 +383,28 @@ var
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    // pKeyPath
-    Ctx.UnpackPtr;
-    // pValueName
-    Ctx.UnpackPtr;
+    HasKeyPath := Assigned(Ctx.UnpackPtr);
+    HasValueName := Assigned(Ctx.UnpackPtr);
     ulValueType := Ctx.UnpackUInt32;
     cbValueData := Ctx.UnpackUInt32;
-    // pValueData
-    Ctx.UnpackPtr;
+    pValueData := Ctx.UnpackPtr(cbValueData);
+    if ((ulValueType = REG_DWORD) and (cbValueData <> 4)) or
+       ((ulValueType = REG_QWORD) and (cbValueData <> 8)) then
+      raise Exception.Create('Invalid GPO numeric value size');
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    pKeyPath := Ctx.UnpackWideStr;
-    pValueName := Ctx.UnpackWideStr;
-    dataSize := Ctx.UnpackUInt32;
-    if dataSize <> cbValueData then
-      raise Exception.CreateFmt('Expected GPO data size and actual size differs: %d - %d', [cbValueData, dataSize]);
-    pValueData := Ctx.MemoryContext^.GetMem(dataSize);
-    Move(PByte(Ctx.Unpack(dataSize))^, pValueData[0], dataSize);
+    pKeyPath := Ctx.UnpackWideStr(HasKeyPath);
+    pValueName := Ctx.UnpackWideStr(HasValueName);
+    if Assigned(pValueData) then
+    begin
+      dataSize := Ctx.UnpackCount(cbValueData);
+      pValueData := Ctx.MemoryContext^.GetMem(dataSize);
+      if dataSize > 0 then
+        Move(PByte(Ctx.Unpack(dataSize))^, pValueData[0], dataSize);
+      Ctx.UnpackAlign(4);
+    end;
   end;
 end;
 
@@ -403,8 +412,8 @@ procedure TOP_POLICY_ELEMENT.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Ctx.PackPtr(Pointer(pKeyPath));
-    Ctx.PackPtr(Pointer(pValueName));
+    Ctx.PackPtr(@pKeyPath);
+    Ctx.PackPtr(@pValueName);
     Ctx.PackUInt32(ulValueType);
     Ctx.PackUInt32(cbValueData);
     Ctx.PackPtr(pValueData);
@@ -414,8 +423,12 @@ begin
   begin
     Ctx.PackWideStr(pKeyPath);
     Ctx.PackWideStr(pValueName);
-    Ctx.PackUInt32(cbValueData);
-    Ctx.Pack(@pValueData[0], cbValueData);
+    if Assigned(pValueData) then
+    begin
+      Ctx.PackUInt32(cbValueData);
+      Ctx.Pack(@pValueData[0], cbValueData);
+      Ctx.Padd((4 - (cbValueData mod 4)) mod 4);
+    end;
   end;
 end;
 
@@ -425,19 +438,22 @@ begin
 
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Inc(Result, SizeOf(pKeyPath));
-    Inc(Result, SizeOf(pValueName));
+    Inc(Result, NDR_PointerSize);
+    Inc(Result, NDR_PointerSize);
     Inc(Result, SizeOf(ulValueType));
     Inc(Result, SizeOf(cbValueData));
-    Inc(Result, SizeOf(pValueData));
+    Inc(Result, NDR_PointerSize);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
     Inc(Result, NDRWideStrSize(pKeyPath));
     Inc(Result, NDRWideStrSize(pValueName));
-    Inc(Result, SizeOf(cbValueData));
-    Inc(Result, cbValueData);
+    if Assigned(pValueData) then
+    begin
+      Inc(Result, SizeOf(cbValueData));
+      Inc(Result, SizeUInt(cbValueData) + (4 - (cbValueData mod 4)) mod 4);
+    end;
   end;
 end;
 
@@ -446,27 +462,26 @@ end;
 procedure TOP_POLICY_ELEMENT_LIST.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
   NbElements: UInt32;
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    // pSource
-    Ctx.UnpackPtr;
+    HasSource := Assigned(Ctx.UnpackPtr);
     ulRootKeyId := Ctx.UnpackUInt32;
     cElements := Ctx.UnpackUInt32;
-    pElements := Ctx.UnpackPtr;
+    pElements := Ctx.UnpackPtr(cElements);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    pSource := Ctx.UnpackWideStr;
+    pSource := Ctx.UnpackWideStr(HasSource);
     if Assigned(pElements) then
     begin
-      NbElements := Ctx.UnpackUInt32;
+      NbElements := Ctx.UnpackCount(cElements, 20);
       pElements := Ctx.MemoryContext^.GetZeroedMem(NbElements, SizeOf(pElements^));
-      for i := 0 to NbElements - 1 do
+      for i := 0 to SizeInt(NbElements) - 1 do
         pElements[i].NDRUnpack(Ctx, NDR_Scalar);
-      for i := 0 to NbElements - 1 do
+      for i := 0 to SizeInt(NbElements) - 1 do
         pElements[i].NDRUnpack(Ctx, NDR_Buffer);
     end;
   end;
@@ -474,7 +489,7 @@ end;
 
 procedure TOP_POLICY_ELEMENT_LIST.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 var
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
@@ -486,13 +501,13 @@ begin
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    Ctx.PackWideStr(pSource);
+    Ctx.PackWideStr(pSource, Assigned(Pointer(pSource)));
     if Assigned(pElements) then
     begin
       Ctx.PackUInt32(cElements);
-      for i := 0 to cElements - 1 do
+      for i := 0 to SizeInt(cElements) - 1 do
         pElements[i].NDRPack(Ctx, NDR_Scalar);
-      for i := 0 to cElements - 1 do
+      for i := 0 to SizeInt(cElements) - 1 do
         pElements[i].NDRPack(Ctx, NDR_Buffer);
     end;
   end;
@@ -500,26 +515,27 @@ end;
 
 function TOP_POLICY_ELEMENT_LIST.NDRSize(NDRFormat: UInt32): SizeUInt;
 var
-  i: Integer;
+  i: SizeInt;
 begin
   Result := 0;
 
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Inc(Result, SizeOf(pSource));
+    Inc(Result, NDR_PointerSize);
     Inc(Result, SizeOf(ulRootKeyId));
     Inc(Result, SizeOf(cElements));
-    Inc(Result, SizeOf(pElements));
+    Inc(Result, NDR_PointerSize);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    Inc(Result, NDRWideStrSize(pSource));
+    Inc(Result, NDRWideStrSize(pSource, Assigned(Pointer(pSource))));
+    if not Assigned(pElements) then
+      Exit;
     Inc(Result, SizeOf(cElements));
-
-    for i := 0 to cElements - 1 do
+    for i := 0 to SizeInt(cElements) - 1 do
       Inc(Result, pElements[i].NDRSize(NDR_Scalar));
-    for i := 0 to cElements - 1 do
+    for i := 0 to SizeInt(cElements) - 1 do
       Inc(Result, pElements[i].NDRSize(NDR_Buffer));
   end;
 end;
@@ -529,12 +545,12 @@ end;
 procedure TOP_POLICY_PART.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
   NbElementLists: UInt32;
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     cElementLists := Ctx.UnpackUInt32;
-    pElementsLists := Ctx.UnpackPtr;
+    pElementsLists := Ctx.UnpackPtr(cElementLists);
     Extension.NDRUnpack(Ctx, NDR_Scalar);
   end;
 
@@ -542,19 +558,20 @@ begin
   begin
     if Assigned(pElementsLists) then
     begin
-      NbElementLists := Ctx.UnpackUInt32;
+      NbElementLists := Ctx.UnpackCount(cElementLists, 16);
       pElementsLists := Ctx.MemoryContext^.GetZeroedMem(NbElementLists, SizeOf(pElementsLists^));
-      for i := 0 to NbElementLists - 1 do
+      for i := 0 to SizeInt(NbElementLists) - 1 do
         pElementsLists[i].NDRUnpack(Ctx, NDR_Scalar);
-      for i := 0 to NbElementLists - 1 do
+      for i := 0 to SizeInt(NbElementLists) - 1 do
         pElementsLists[i].NDRUnpack(Ctx, NDR_Buffer);
     end;
+    Extension.NDRUnpack(Ctx, NDR_Buffer);
   end;
 end;
 
 procedure TOP_POLICY_PART.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 var
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
@@ -568,9 +585,9 @@ begin
     if Assigned(pElementsLists) then
     begin
       Ctx.PackUInt32(cElementLists);
-      for i := 0 to cElementLists - 1 do
+      for i := 0 to SizeInt(cElementLists) - 1 do
         pElementsLists[i].NDRPack(Ctx, NDR_Scalar);
-      for i := 0 to cElementLists - 1 do
+      for i := 0 to SizeInt(cElementLists) - 1 do
         pElementsLists[i].NDRPack(Ctx, NDR_Buffer);
     end;
     Extension.NDRPack(Ctx, NDR_Buffer);
@@ -579,26 +596,27 @@ end;
 
 function TOP_POLICY_PART.NDRSize(NDRFormat: UInt32): SizeUInt;
 var
-  i: Integer;
+  i: SizeInt;
 begin
   Result := 0;
 
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     Inc(Result, SizeOf(cElementLists));
-    Inc(Result, SizeOf(pElementsLists));
+    Inc(Result, NDR_PointerSize);
     Inc(Result, Extension.NDRSize(NDR_Scalar));
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    Inc(Result, SizeOf(cElementLists));
-
-    for i := 0 to cElementLists - 1 do
-      Inc(Result, pElementsLists[i].NDRSize(NDR_Scalar));
-    for i := 0 to cElementLists - 1 do
-      Inc(Result, pElementsLists[i].NDRSize(NDR_Buffer));
     Inc(Result, Extension.NDRSize(NDR_Buffer));
+    if not Assigned(pElementsLists) then
+      Exit;
+    Inc(Result, SizeOf(cElementLists));
+    for i := 0 to SizeInt(cElementLists) - 1 do
+      Inc(Result, pElementsLists[i].NDRSize(NDR_Scalar));
+    for i := 0 to SizeInt(cElementLists) - 1 do
+      Inc(Result, pElementsLists[i].NDRSize(NDR_Buffer));
   end;
 end;
 
@@ -609,12 +627,11 @@ begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     Rid := Ctx.UnpackUInt32;
-    // lpSid
-    Ctx.UnpackPtr;
+    HasSid := Assigned(Ctx.UnpackPtr);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
-    lpSid := Ctx.UnpackWideStr;
+    lpSid := Ctx.UnpackWideStr(HasSid);
 end;
 
 procedure TOP_JOINPROV3_PART.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
@@ -626,7 +643,7 @@ begin
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
-    Ctx.PackWideStr(lpSid);
+    Ctx.PackWideStr(lpSid, Assigned(Pointer(lpSid)));
 end;
 
 function TOP_JOINPROV3_PART.NDRSize(NDRFormat: UInt32): SizeUInt;
@@ -640,7 +657,7 @@ begin
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
-    Inc(Result, NDRWideStrSize(lpSid));
+    Inc(Result, NDRWideStrSize(lpSid, Assigned(Pointer(lpSid))));
 end;
 
 { TOP_PACKAGE_PART }
@@ -648,7 +665,7 @@ end;
 procedure TOP_PACKAGE_PART.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
   Size: UInt32;
-  PreviousOffset: SizeInt;
+  PreviousLimit: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
@@ -656,6 +673,8 @@ begin
     ulFlags := Ctx.UnpackUInt32;
     PartLen := Ctx.UnpackUInt32;
     Part.RawBytes := Ctx.UnpackPtr;
+    if not Assigned(Part.RawBytes) and ((PartLen <> 0) or ((ulFlags and 1) <> 0)) then
+      raise Exception.Create('Missing package part');
     Extension.NDRUnpack(Ctx, NDR_Scalar);
   end;
 
@@ -663,20 +682,32 @@ begin
   begin
     if Assigned(Part.RawBytes) then
     begin
-      Size := Ctx.UnpackUInt32;
-      PreviousOffset := Ctx.Current;
-      if Size <> PartLen then
-        raise Exception.CreateFmt('Expected blob size and actual size differs: %d - %d', [PartLen, Size]);
-      Part.RawBytes := Ctx.MemoryContext^.GetZeroedMem(Size);
-
-      if IsEqualGuid(PartType, GUID_JOIN_PROVIDER) then
-        TODJ_WIN7BLOB_serialized.NDRUnpack(Ctx, Part.Win7Blob^)
-      else if IsEqualGuid(PartType, GUID_JOIN_PROVIDER3) then
-        TOP_JOINPROV3_PART_serialized_ptr.NDRUnpack(Ctx, Part.JoinProv3)
-      else if IsEqualGuid(PartType, GUID_POLICY_PROVIDER) then
-        TOP_POLICY_PART_serialized_ptr.NDRUnpack(Ctx, Part.PolicyProvider);
-      Ctx.Current := PreviousOffset + Size;
+      Size := Ctx.UnpackCount(PartLen);
+      PreviousLimit := Ctx.BeginBlock(Size);
+      try
+        if IsEqualGuid(PartType, GUID_JOIN_PROVIDER) then
+        begin
+          Part.Win7Blob := Ctx.MemoryContext^.GetZeroedMem(SizeOf(TODJ_WIN7BLOB));
+          TODJ_WIN7BLOB_serialized.NDRUnpack(Ctx, Part.Win7Blob^);
+        end
+        else if IsEqualGuid(PartType, GUID_JOIN_PROVIDER3) then
+          TOP_JOINPROV3_PART_serialized_ptr.NDRUnpack(Ctx, Part.JoinProv3)
+        else if IsEqualGuid(PartType, GUID_POLICY_PROVIDER) then
+          TOP_POLICY_PART_serialized_ptr.NDRUnpack(Ctx, Part.PolicyProvider)
+        else if (ulFlags and 1) <> 0 then
+          raise Exception.Create('Unsupported essential package part')
+        else
+        begin
+          Part.RawBytes := nil;
+          Ctx.Current := Ctx.BufferLength; // Unknown, optional part.
+        end;
+        Ctx.RequireBlockEnd;
+      finally
+        Ctx.EndBlock(PreviousLimit);
+      end;
+      Ctx.UnpackAlign(4);
     end;
+    Extension.NDRUnpack(Ctx, NDR_Buffer);
   end;
 end;
 
@@ -704,6 +735,7 @@ begin
       else if IsEqualGuid(PartType, GUID_POLICY_PROVIDER) then
         TOP_POLICY_PART_serialized_ptr.NDRPack(Ctx, Part.PolicyProvider);
     end;
+    Extension.NDRPack(Ctx, NDR_Buffer);
   end;
 end;
 
@@ -727,12 +759,15 @@ begin
       Inc(Result, SizeOf(PartLen));
       Inc(Result, NDRSize_PartBlob);
     end;
+    Inc(Result, Extension.NDRSize(NDR_Buffer));
   end;
 end;
 
 function TOP_PACKAGE_PART.NDRSize_PartBlob: SizeUInt;
 begin
   Result := 0;
+  if not Assigned(Part.RawBytes) then
+    Exit;
 
   if IsEqualGuid(PartType, GUID_JOIN_PROVIDER) then
     Inc(Result, TODJ_WIN7BLOB_serialized.NDRSize(Part.Win7Blob^))
@@ -748,12 +783,12 @@ procedure TOP_PACKAGE_PART_COLLECTION.NDRUnpack(Ctx: TNDRUnpackContext;
   NDRFormat: UInt32);
 var
   NbParts: UInt32;
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     cParts := Ctx.UnpackUInt32;
-    pParts := Ctx.UnpackPtr;
+    pParts := Ctx.UnpackPtr(cParts);
     Extension.NDRUnpack(Ctx, NDR_Scalar);
   end;
 
@@ -761,20 +796,21 @@ begin
   begin
     if Assigned(pParts) then
     begin
-      NbParts := Ctx.UnpackUInt32;
+      NbParts := Ctx.UnpackCount(cParts, 36);
       pParts := Ctx.MemoryContext^.GetMem(NbParts, SizeOf(pParts^));
-      for i := 0 to NbParts - 1 do
+      for i := 0 to SizeInt(NbParts) - 1 do
         pParts[i].NDRUnpack(Ctx, NDR_Scalar);
-      for i := 0 to NbParts - 1 do
+      for i := 0 to SizeInt(NbParts) - 1 do
         pParts[i].NDRUnpack(Ctx, NDR_Buffer);
     end;
+    Extension.NDRUnpack(Ctx, NDR_Buffer);
   end;
 end;
 
 procedure TOP_PACKAGE_PART_COLLECTION.NDRPack(Ctx: TNDRPackContext;
   NDRFormat: UInt32);
 var
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
@@ -788,18 +824,18 @@ begin
     if Assigned(pParts) then
     begin
       Ctx.PackUInt32(cParts);
-      for i := 0 to cParts - 1 do
+      for i := 0 to SizeInt(cParts) - 1 do
         pParts[i].NDRPack(Ctx, NDR_Scalar);
-      for i := 0 to cParts - 1 do
+      for i := 0 to SizeInt(cParts) - 1 do
         pParts[i].NDRPack(Ctx, NDR_Buffer);
     end;
-    //Extension.NDRUnpack(Ctx, NDR_Buffer);
+    Extension.NDRPack(Ctx, NDR_Buffer);
   end;
 end;
 
 function TOP_PACKAGE_PART_COLLECTION.NDRSize(NDRFormat: UInt32): SizeUInt;
 var
-  i: Integer;
+  i: SizeInt;
 begin
   Result := 0;
 
@@ -812,13 +848,14 @@ begin
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
+    Inc(Result, Extension.NDRSize(NDR_Buffer));
+    if not Assigned(pParts) then
+      Exit;
     Inc(Result, SizeOf(cParts));
-
-    for i := 0 to cParts - 1 do
+    for i := 0 to SizeInt(cParts) - 1 do
       Inc(Result, pParts[i].NDRSize(NDR_Scalar));
-    for i := 0 to cParts - 1 do
+    for i := 0 to SizeInt(cParts) - 1 do
       Inc(Result, pParts[i].NDRSize(NDR_Buffer));
-    //Extension.NDRUnpack(Ctx, NDR_Buffer);
   end;
 end;
 
@@ -828,20 +865,26 @@ procedure TOP_PACKAGE_PART_COLLECTION_blob.NDRUnpack(Ctx: TNDRUnpackContext;
   NDRFormat: UInt32);
 var
   Size: UInt32;
+  PreviousLimit: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     cbBlob := Ctx.UnpackUInt32;
-    pPackagePartCollection.p := Ctx.UnpackPtr;
+    pPackagePartCollection.p := Ctx.UnpackPtr(cbBlob);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
     if Assigned(pPackagePartCollection.p) then
     begin
-      Size := Ctx.UnpackUInt32;
-      if Size <> cbBlob then
-        raise Exception.CreateFmt('Expected blob size and actual size differs: %d - %d', [cbBlob, Size]);
-      TOP_PACKAGE_PART_COLLECTION_serialized_ptr.NDRUnpack(Ctx, pPackagePartCollection);
+      Size := Ctx.UnpackCount(cbBlob);
+      PreviousLimit := Ctx.BeginBlock(Size);
+      try
+        TOP_PACKAGE_PART_COLLECTION_serialized_ptr.NDRUnpack(Ctx, pPackagePartCollection);
+        Ctx.RequireBlockEnd;
+      finally
+        Ctx.EndBlock(PreviousLimit);
+      end;
+      Ctx.UnpackAlign(4);
     end;
 end;
 
@@ -881,7 +924,10 @@ end;
 
 function TOP_PACKAGE_PART_COLLECTION_blob.NDRSize_blob: SizeUInt;
 begin
-  Result := TOP_PACKAGE_PART_COLLECTION_serialized_ptr.NDRSize(pPackagePartCollection);
+  if Assigned(pPackagePartCollection.p) then
+    Result := TOP_PACKAGE_PART_COLLECTION_serialized_ptr.NDRSize(pPackagePartCollection)
+  else
+    Result := 0;
 end;
 
 { TOP_BLOB }
@@ -893,17 +939,17 @@ begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     cbBlob := Ctx.UnpackUInt32;
-    pBlob := Ctx.UnpackPtr;
+    pBlob := Ctx.UnpackPtr(cbBlob);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
     if Assigned(pBlob) then
     begin
-      Size := Ctx.UnpackUInt32;
-      if Size <> cbBlob then
-        raise Exception.CreateFmt('Expected blob size and actual size differs: %d - %d', [cbBlob, Size]);
+      Size := Ctx.UnpackCount(cbBlob);
       pBlob := Ctx.MemoryContext^.GetMem(Size);
-      Move(PByte(Ctx.Unpack(Size))^, pBlob[0], Size);
+      if Size > 0 then
+        Move(PByte(Ctx.Unpack(Size))^, pBlob[0], Size);
+      Ctx.UnpackAlign(4);
     end;
 end;
 
@@ -920,6 +966,7 @@ begin
     begin
       Ctx.PackUInt32(cbBlob);
       Ctx.Pack(@pBlob[0], cbBlob);
+      Ctx.Padd((4 - (cbBlob mod 4)) mod 4);
     end;
 end;
 
@@ -937,7 +984,7 @@ begin
     if Assigned(pBlob) then
     begin
       Inc(Result, SizeOf(cbBlob));
-      Inc(Result, cbBlob);
+      Inc(Result, SizeUInt(cbBlob) + (4 - (cbBlob mod 4)) mod 4);
     end;
 end;
 
@@ -1012,31 +1059,25 @@ procedure TDOMAIN_CONTROLLER_INFO.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: U
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    // dc_unc
-    Ctx.UnpackPtr;
-    // dc_address
-    Ctx.UnpackPtr;
+    HasString[0] := Assigned(Ctx.UnpackPtr);
+    HasString[1] := Assigned(Ctx.UnpackPtr);
     dc_address_type := TDS_AddressType(Ctx.UnpackUInt32);
     domain_guid := Ctx.UnpackGuid;
-    // domain_name
-    Ctx.UnpackPtr;
-    // forest_name
-    Ctx.UnpackPtr;
+    HasString[2] := Assigned(Ctx.UnpackPtr);
+    HasString[3] := Assigned(Ctx.UnpackPtr);
     dc_flags := Ctx.UnpackUInt32;
-    // dc_site_name
-    Ctx.UnpackPtr;
-    // client_site_name
-    Ctx.UnpackPtr;
+    HasString[4] := Assigned(Ctx.UnpackPtr);
+    HasString[5] := Assigned(Ctx.UnpackPtr);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    dc_unc := Ctx.UnpackWideStr;
-    dc_address := Ctx.UnpackWideStr;
-    domain_name := Ctx.UnpackWideStr;
-    forest_name := Ctx.UnpackWideStr;
-    dc_site_name := Ctx.UnpackWideStr;
-    client_site_name := Ctx.UnpackWideStr;
+    dc_unc := Ctx.UnpackWideStr(HasString[0]);
+    dc_address := Ctx.UnpackWideStr(HasString[1]);
+    domain_name := Ctx.UnpackWideStr(HasString[2]);
+    forest_name := Ctx.UnpackWideStr(HasString[3]);
+    dc_site_name := Ctx.UnpackWideStr(HasString[4]);
+    client_site_name := Ctx.UnpackWideStr(HasString[5]);
   end;
 end;
 
@@ -1058,12 +1099,12 @@ begin
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    Ctx.PackWideStr(dc_unc);
-    Ctx.PackWideStr(dc_address);
-    Ctx.PackWideStr(domain_name);
-    Ctx.PackWideStr(forest_name);
-    Ctx.PackWideStr(dc_site_name);
-    Ctx.PackWideStr(client_site_name);
+    Ctx.PackWideStr(dc_unc, Assigned(Pointer(dc_unc)));
+    Ctx.PackWideStr(dc_address, Assigned(Pointer(dc_address)));
+    Ctx.PackWideStr(domain_name, Assigned(Pointer(domain_name)));
+    Ctx.PackWideStr(forest_name, Assigned(Pointer(forest_name)));
+    Ctx.PackWideStr(dc_site_name, Assigned(Pointer(dc_site_name)));
+    Ctx.PackWideStr(client_site_name, Assigned(Pointer(client_site_name)));
   end;
 end;
 
@@ -1075,7 +1116,7 @@ begin
   begin
     Inc(Result, NDR_PointerSize);
     Inc(Result, NDR_PointerSize);
-    Inc(Result, SizeOf(dc_address_type));
+    Inc(Result, SizeOf(UInt32));
     Inc(Result, SizeOf(domain_guid));
     Inc(Result, NDR_PointerSize);
     Inc(Result, NDR_PointerSize);
@@ -1086,12 +1127,12 @@ begin
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    Inc(Result, NDRWideStrSize(dc_unc));
-    Inc(Result, NDRWideStrSize(dc_address));
-    Inc(Result, NDRWideStrSize(domain_name));
-    Inc(Result, NDRWideStrSize(forest_name));
-    Inc(Result, NDRWideStrSize(dc_site_name));
-    Inc(Result, NDRWideStrSize(client_site_name));
+    Inc(Result, NDRWideStrSize(dc_unc, Assigned(Pointer(dc_unc))));
+    Inc(Result, NDRWideStrSize(dc_address, Assigned(Pointer(dc_address))));
+    Inc(Result, NDRWideStrSize(domain_name, Assigned(Pointer(domain_name))));
+    Inc(Result, NDRWideStrSize(forest_name, Assigned(Pointer(forest_name))));
+    Inc(Result, NDRWideStrSize(dc_site_name, Assigned(Pointer(dc_site_name))));
+    Inc(Result, NDRWideStrSize(client_site_name, Assigned(Pointer(client_site_name))));
   end;
 end;
 
@@ -1110,60 +1151,72 @@ begin
     Inc(Result, NDR_PointerSize);
   end;
 
-  if (NDRFormat and NDR_Buffer) > 0 then
+  if ((NDRFormat and NDR_Buffer) > 0) and Assigned(Pointer(Buffer)) then
   begin
     Inc(Result, SizeOf(UInt32) * 3);
-    Len := StrLenW(PWideChar(@Buffer[1]));
+    Len := System.Length(Buffer);
     Inc(Result, (Len + Len mod 2) * 2);
   end;
 end;
 
 procedure TODJ_UNICODE_STRING.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
-  Len: UInt32;
+  MaxLen, Offset, Len: UInt32;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     Length := Ctx.UnpackUInt16;
     MaximumLength := Ctx.UnpackUInt16;
-    // Buffer
-    Ctx.UnpackPtr;
+    HasBuffer := Assigned(Ctx.UnpackPtr);
+    if (Length > MaximumLength) or (Length mod 2 <> 0) or
+       ((Length <> 0) and not HasBuffer) then
+      raise Exception.Create('Invalid ODJ Unicode string');
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    // MaxLength
-    Ctx.UnpackUInt32;
-    // Always 0
-    Ctx.UnpackUInt32;
-    // Length
-    Len := Ctx.UnpackUInt32;
-    Len := Len + (Len mod 2);
-
-    SetLength(Buffer, Len);
-    Move(PWideChar(Ctx.Unpack(Len * 2))^, Buffer[1], Len * 2);
+    Buffer := '';
+    if HasBuffer then
+    begin
+      MaxLen := Ctx.UnpackUInt32;
+      Offset := Ctx.UnpackUInt32;
+      Len := Ctx.UnpackUInt32;
+      if (Offset <> 0) or (MaxLen <> MaximumLength div 2) or (Len <> Length div 2) then
+        raise Exception.Create('Invalid ODJ Unicode string bounds');
+      Ctx.RequireBytes(Len, 2);
+      SetLength(Buffer, Len);
+      if Len > 0 then
+        Move(PWideChar(Ctx.Unpack(SizeInt(Len) * 2))^, Buffer[1], SizeInt(Len) * 2);
+      Ctx.UnpackAlign(4);
+    end;
   end;
 end;
 
 procedure TODJ_UNICODE_STRING.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 var
   NbChars: PtrInt;
+  Present: Boolean;
 begin
+  NbChars := System.Length(Buffer);
+  Present := Assigned(Pointer(Buffer));
+  if NbChars > (High(UInt16) div 2) - 1 then
+    raise Exception.Create('ODJ Unicode string too long');
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    NbChars := StrLenW(PWideChar(@Buffer[1]));
     Ctx.PackUInt16(NbChars * 2);
-    Ctx.PackUInt16((NbChars + 1) * 2);
+    Ctx.PackUInt16((NbChars + Ord(Present)) * 2);
     Ctx.PackPtr(Pointer(Buffer));
   end;
 
-  if (NDRFormat and NDR_Buffer) > 0 then
+  if ((NDRFormat and NDR_Buffer) > 0) and Present then
   begin
-    NbChars := StrLenW(PWideChar(@Buffer[1]));
     Ctx.PackUInt32(NbChars + 1);
     Ctx.PackUInt32(0);
     Ctx.PackUInt32(NbChars);
-    Ctx.Pack(@Buffer[1], (NbChars + NbChars mod 2) * 2);
+    if NbChars > 0 then
+      Ctx.Pack(@Buffer[1], NbChars * 2);
+    if NbChars mod 2 <> 0 then
+      Ctx.PackUInt16(0);
   end;
 end;
 
@@ -1246,12 +1299,9 @@ procedure TODJ_WIN7BLOB.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    // lpDomain
-    Ctx.UnpackPtr;
-    //lpMachineName
-    Ctx.UnpackPtr;
-    // lpMachinePassword
-    Ctx.UnpackPtr;
+    HasString[0] := Assigned(Ctx.UnpackPtr);
+    HasString[1] := Assigned(Ctx.UnpackPtr);
+    HasString[2] := Assigned(Ctx.UnpackPtr);
     /// Padding
     Ctx.UnpackUInt32;
     DnsDomainInfo.NDRUnpack(Ctx, NDR_Scalar);
@@ -1261,9 +1311,9 @@ begin
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
-    lpDomain := Ctx.UnpackWideStr;
-    lpMachineName := Ctx.UnpackWideStr;
-    lpMachinePassword := Ctx.UnpackWideStr;
+    lpDomain := Ctx.UnpackWideStr(HasString[0]);
+    lpMachineName := Ctx.UnpackWideStr(HasString[1]);
+    lpMachinePassword := Ctx.UnpackWideStr(HasString[2]);
     DnsDomainInfo.NDRUnpack(Ctx, NDR_Buffer);
     DcInfo.NDRUnpack(Ctx, NDR_Buffer);
   end;
@@ -1273,9 +1323,9 @@ procedure TODJ_WIN7BLOB.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Ctx.PackPtr(Pointer(lpDomain));
-    Ctx.PackPtr(Pointer(lpMachineName));
-    Ctx.PackPtr(Pointer(lpMachinePassword));
+    Ctx.PackPtr(@lpDomain);
+    Ctx.PackPtr(@lpMachineName);
+    Ctx.PackPtr(@lpMachinePassword);
     /// Padding
     Ctx.PackUInt32($ffffffff);
     DnsDomainInfo.NDRPack(Ctx, NDR_Scalar);
@@ -1323,31 +1373,37 @@ end;
 procedure TODJ_BLOB.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
   Size: UInt32;
-  PreviousOffset: SizeInt;
+  PreviousLimit: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     ulODJFormat := TODJ_Format(Ctx.UnpackUInt32);
     cbBlob := Ctx.UnpackUInt32;
-    pBlob.RawBytes := Pointer(Ctx.UnpackPtr);
+    pBlob.RawBytes := Ctx.UnpackPtr(1);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
     if Assigned(pBlob.RawBytes) then
     begin
-      Size := Ctx.UnpackUInt32;
-      PreviousOffset := Ctx.Current;
-      if Size <> cbBlob then
-        raise Exception.CreateFmt('Expected blob size and actual size differs: %d - %d', [cbBlob, Size]);
-      pBlob.RawBytes := Ctx.MemoryContext^.GetZeroedMem(Size);
-
-      case ulODJFormat of
-        ODJ_WIN7BLOB:
-          TODJ_WIN7BLOB_serialized.NDRUnpack(Ctx, pBlob.Win7Blob^);
-        OP_PACKAGE:
+      Size := Ctx.UnpackCount(cbBlob);
+      PreviousLimit := Ctx.BeginBlock(Size);
+      try
+        case ulODJFormat of
+          ODJ_WIN7BLOB:
+          begin
+            pBlob.Win7Blob := Ctx.MemoryContext^.GetZeroedMem(SizeOf(TODJ_WIN7BLOB));
+            TODJ_WIN7BLOB_serialized.NDRUnpack(Ctx, pBlob.Win7Blob^);
+          end;
+          OP_PACKAGE:
             TOP_PACKAGE_serialized_ptr.NDRUnpack(Ctx, pBlob.OPPackage);
+        else
+          raise Exception.Create('Unsupported ODJ format');
+        end;
+        Ctx.RequireBlockEnd;
+      finally
+        Ctx.EndBlock(PreviousLimit);
       end;
-      Ctx.Current := PreviousOffset + Size;
+      Ctx.UnpackAlign(4);
     end;
 end;
 
@@ -1380,7 +1436,7 @@ begin
 
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Inc(Result, SizeOf(ulODJFormat));
+    Inc(Result, SizeOf(UInt32));
     Inc(Result, SizeOf(cbBlob));
     Inc(Result, NDR_PointerSize);
   end;
@@ -1408,29 +1464,31 @@ end;
 
 procedure TODJ_PROVISION_DATA.NDRUnpack(Ctx: TNDRUnpackContext; NDRFormat: UInt32);
 var
-  i: Integer;
   NbBlobs: UInt32;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     Version := Ctx.UnpackUInt32;
+    if Version <> 1 then
+      raise Exception.Create('Unsupported ODJ version');
     ulcBlobs := Ctx.UnpackUInt32;
-    pBlobs := Ctx.UnpackPtr;
+    pBlobs := Ctx.UnpackPtr(ulcBlobs);
   end;
 
   if (NDRFormat and NDR_Buffer) > 0 then
   begin
     if Assigned(pBlobs) then
     begin
-      NbBlobs := Ctx.UnpackUInt32;
+      NbBlobs := Ctx.UnpackCount(ulcBlobs, 12);
       pBlobs := Ctx.MemoryContext^.GetMem(NbBlobs, SizeOf(pBlobs^));
 
       // Scalar Part
-      for i := 0 to NbBlobs - 1 do
+      for i := 0 to SizeInt(NbBlobs) - 1 do
         pBlobs[i].NDRUnpack(Ctx, NDR_Scalar);
 
       // Buffer Part
-      for i := 0 to NbBlobs - 1 do
+      for i := 0 to SizeInt(NbBlobs) - 1 do
         pBlobs[i].NDRUnpack(Ctx, NDR_Buffer);
     end;
   end;
@@ -1438,7 +1496,7 @@ end;
 
 procedure TODJ_PROVISION_DATA.NDRPack(Ctx: TNDRPackContext; NDRFormat: UInt32);
 var
-  i: Integer;
+  i: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
@@ -1447,23 +1505,23 @@ begin
     Ctx.PackPtr(pBlobs);
   end;
 
-  if (NDRFormat and NDR_Buffer) > 0 then
+  if ((NDRFormat and NDR_Buffer) > 0) and Assigned(pBlobs) then
   begin
     Ctx.PackUInt32(ulcBlobs);
 
     // Scalar Part
-    for i := 0 to ulcBlobs - 1 do
+    for i := 0 to SizeInt(ulcBlobs) - 1 do
       pBlobs[i].NDRPack(Ctx, NDR_Scalar);
 
     // Buffer Part
-    for i := 0 to ulcBlobs - 1 do
+    for i := 0 to SizeInt(ulcBlobs) - 1 do
       pBlobs[i].NDRPack(Ctx, NDR_Buffer);
   end;
 end;
 
 function TODJ_PROVISION_DATA.NDRSize(NDRFormat: UInt32): SizeUInt;
 var
-  i: Integer;
+  i: SizeInt;
 begin
   Result := 0;
 
@@ -1474,16 +1532,16 @@ begin
     Inc(Result, NDR_PointerSize);
   end;
 
-  if (NDRFormat and NDR_Buffer) > 0 then
+  if ((NDRFormat and NDR_Buffer) > 0) and Assigned(pBlobs) then
   begin
     Inc(Result, SizeOf(ulcBlobs));
 
     // Scalar Part
-    for i := 0 to ulcBlobs - 1 do
+    for i := 0 to SizeInt(ulcBlobs) - 1 do
       Inc(Result, pBlobs[i].NDRSize(NDR_Scalar));
 
     // Buffer Part
-    for i := 0 to ulcBlobs - 1 do
+    for i := 0 to SizeInt(ulcBlobs) - 1 do
       Inc(Result, pBlobs[i].NDRSize(NDR_Buffer));
   end;
 end;

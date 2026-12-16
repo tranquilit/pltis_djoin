@@ -166,10 +166,6 @@ begin
   DomainCN := DNToCN(ldap.DefaultDN);
   ForestCN := DNToCN(ldap.RootDN); // Only works with two levels of subdomains
   Netbios := ldap.NetbiosDN;
-  if Address = '' then
-    Addr := FormatUtf8('\\%', [DnsLookup(ldap.Settings.TargetHost)])
-  else
-    Addr := FormatUtf8('\\%', [Address]);
 
   aStatus := PrepareComputerEntry(ldap, ComputerName, DN, ErrMsg, Password, HostActionIfExists, RemoveSPN);
   if aStatus <> ccrSuccess then
@@ -179,7 +175,7 @@ begin
                                       + #13#10 + '%', [aStatus, ErrMsg]));
 
   // Computer Object
-  ComputerObject := ldap.SearchFirst(DN, FormatUtf8('(sAMAccountName=%$)', [ComputerName]), []);
+  ComputerObject := ldap.SearchFirst(DN, FormatUtf8('(sAMAccountName=%$)', [LdapEscape(ComputerName)]), []);
   if not (Assigned(ComputerObject) and ComputerObject.CopyObjectSid(SidStr)) then
     raise Exception.Create('Unable to retrieve computer SID');
   PSidStr := @SidStr[1];
@@ -194,15 +190,20 @@ begin
   if DomainController = '' then
     DCObject := GetDCforIp(ldap)
   else
-    DCObject := ldap.SearchFirst(ldap.DefaultDN,FormatUtf8('(&(dNSHostName=%)(primaryGroupID=516))',[DomainController]),['dNSHostName', 'serverReferenceBL']);
+    DCObject := ldap.SearchFirst(ldap.DefaultDN,FormatUtf8('(&(dNSHostName=%)(primaryGroupID=516))',[LdapEscape(DomainController)]),['dNSHostName', 'serverReferenceBL']);
   if not Assigned(DCObject) then
      raise Exception.Create('Unable to retreive Domain Controller object');
   DC := FormatUtf8('\\%', [DCObject.Attributes.Find('dNSHostName').GetReadable]);
+  if Address = '' then
+    Address := DnsLookup(DCObject.Attributes.Find('dNSHostName').GetReadable);
+  if Address = '' then
+    raise Exception.Create('Unable to resolve Domain Controller address');
+  Addr := FormatUtf8('\\%', [Address]);
   DCReference := DCObject.Attributes.Find('serverReferenceBL').GetReadable;
   SiteName := String(DNToCN(DCReference)).Split('/')[3];
 
   // Base Dn Object
-  DNObject := ldap.SearchFirst(ldap.DefaultDN, FormatUtf8('(distinguishedName=%)', [ldap.DefaultDN]), []);
+  DNObject := ldap.SearchFirst(ldap.DefaultDN, FormatUtf8('(distinguishedName=%)', [LdapEscape(ldap.DefaultDN)]), []);
   if not Assigned(DNObject) or not DNObject.CopyObjectGUID(DomGuid) then
      raise Exception.Create('Unable to retreive Domain object');
 
@@ -239,10 +240,10 @@ begin
     Exit;
   Filter := '';// '(objectClass=groupPolicyContainer)';
   if (DisplayName <> '*') and (DisplayName <> '') then
-     Filter := Format('(displayName=%s)', [DisplayName]);
+     Filter := Format('(displayName=%s)', [LdapEscape(DisplayName)]);
   // TODO: Check if GUID is valid
   if (Guid <> '*') and (Guid <> '') then
-     Filter := Format('%s(cn=%s)', [Filter, Guid]);
+     Filter := Format('%s(cn=%s)', [Filter, LdapEscape(Guid)]);
   if Filter <> '' then
      Filter := Format('(&(objectClass=groupPolicyContainer)%s)', [Filter])
   else
@@ -280,39 +281,42 @@ var
   RegValue: TRegistryValue;
   Idx: Integer;
 
-  function _PrepareRead(Delimiter: RawUtf8 = ';'#0): Integer;
+  function ReadDelimiter(Delimiter: AnsiChar): Boolean;
   begin
-    Result := -1;
-    if (content[Idx] = ';') or (content[Idx] = '[') then
+    Result := (Idx >= 1) and (Idx < Length(content)) and
+      (content[Idx] = Delimiter) and (content[Idx + 1] = #0);
+    if Result then
       Inc(Idx, 2);
-    if content[Idx] = ']' then
-      Exit;
-    Result := Pos(Delimiter, content, Idx);
   end;
 
-  function ReadWideString(Delimiter: RawUtf8 = ';'#0): RawUtf8;
+  function ReadWideString(out Value: RawUtf8): Boolean;
   var
-    EndOfPart: SizeInt;
-  begin
-    Result := '';
-    EndOfPart := _PrepareRead(Delimiter);
-    if EndOfPart = -1 then
-      Exit;
-    Result := RawUnicodeToUtf8(@content[Idx], (EndOfPart - Idx) div 2);
-    Idx := EndOfPart;
-  end;
-
-  function ReadBuffer(BufferSize: SizeInt; var Buffer; Delimiter: RawUtf8 = ';'#0): Boolean;
-  var
-    EndOfPart: SizeInt;
+    Start: SizeInt;
   begin
     Result := False;
-    EndOfPart := _PrepareRead(Delimiter);
-    if (EndOfPart = -1) or (EndOfPart - Idx <> BufferSize) then
+    Start := Idx;
+    while Idx < Length(content) do
+    begin
+      if (content[Idx] = #0) and (content[Idx + 1] = #0) then
+      begin
+        Value := RawUnicodeToUtf8(@content[Start], (Idx - Start) div 2);
+        Inc(Idx, 2);
+        Exit(ReadDelimiter(';'));
+      end;
+      Inc(Idx, 2);
+    end;
+  end;
+
+  function ReadBuffer(BufferSize: SizeInt; Buffer: Pointer; Delimiter: AnsiChar): Boolean;
+  begin
+    Result := False;
+    if (BufferSize < 0) or (Idx < 1) or (Idx > Length(content)) or
+       (BufferSize > Length(content) - Idx + 1) then
       Exit;
-    Move(content[Idx], Buffer, BufferSize);
-    Result := True;
-    Idx := EndOfPart;
+    if BufferSize > 0 then
+      Move(content[Idx], Buffer^, BufferSize);
+    Inc(Idx, BufferSize);
+    Result := ReadDelimiter(Delimiter);
   end;
 
 begin
@@ -323,32 +327,31 @@ begin
      (not CompareMem(@content[1], @REGFILE_SIGNATURE[1], Length(REGFILE_SIGNATURE))) then
     Exit;
   Idx := 1 + Length(REGFILE_SIGNATURE);
-  while Idx < Length(content) do
+  while Idx <= Length(content) do
   begin
-    // Format  [key;value;type;size;data] in utf16
-    if content[Idx] <> '[' then
+    // Format [key;value;type;size;data], UTF-16 delimiters and raw binary data.
+    if not ReadDelimiter('[') then
     begin
       WriteLn('Expected opening [ at ', Idx);
       Exit;
     end;
-    // Key
-    RegValue.Key := ReadWideString;
-    RegValue.ValueName := ReadWideString;
-
-    if not (ReadBuffer(SizeOf(RegValue.ValueType), RegValue.ValueType) and
-      ReadBuffer(SizeOf(RegValue.ValueSize), RegValue.ValueSize)) then
-      continue;
-    begin
-      SetLength(RegValue.Value, RegValue.ValueSize);
-      ReadBuffer(RegValue.ValueSize, RegValue.Value[1], ']'#0);
-    end;
-
-    if content[Idx] <> ']' then
+    if not (ReadWideString(RegValue.Key) and ReadWideString(RegValue.ValueName)) then
+      Exit;
+    if not (ReadBuffer(SizeOf(RegValue.ValueType), @RegValue.ValueType, ';') and
+       ReadBuffer(SizeOf(RegValue.ValueSize), @RegValue.ValueSize, ';')) then
+      Exit;
+    if (RegValue.ValueSize > 65535) or (Idx > Length(content)) or
+       (RegValue.ValueSize > Length(content) - Idx + 1) then
+      Exit;
+    if ((RegValue.ValueType = REG_DWORD) and (RegValue.ValueSize <> 4)) or
+       ((RegValue.ValueType = REG_QWORD) and (RegValue.ValueSize <> 8)) then
+      Exit;
+    SetLength(RegValue.Value, RegValue.ValueSize);
+    if not ReadBuffer(RegValue.ValueSize, Pointer(RegValue.Value), ']') then
     begin
       WriteLn('Expected closing ] at ', Idx);
       Exit;
     end;
-    Inc(Idx, 2);
 
     SetLength(Policy.Values, Length(Policy.Values) + 1);
     Policy.Values[Length(Policy.Values) - 1] := RegValue;
@@ -362,55 +365,107 @@ end;
 function TDJoin.LoadFromProvisionData(const ProvisionData: TODJ_PROVISION_DATA
   ): Boolean;
 var
-  BlobId, PartId: Integer;
+  BlobId, PartId: SizeInt;
   Blob: TODJ_BLOB;
-  Win7: PODJ_WIN7BLOB;
   OpPackage: POP_PACKAGE;
   PackageParts: POP_PACKAGE_PART_COLLECTION;
   Part: TOP_PACKAGE_PART;
+  Win7: PODJ_WIN7BLOB;
+
+  function ValidWin7(Win7: PODJ_WIN7BLOB): Boolean;
+  begin
+    Result := False;
+    if not Assigned(Win7) or not Assigned(Win7^.DnsDomainInfo.Sid) then
+      Exit;
+    Result := (Win7^.lpDomain <> '') and (Win7^.lpMachineName <> '') and
+      (Win7^.lpMachinePassword <> '') and (PByte(Win7^.DnsDomainInfo.Sid)^ = 1) and
+      (Win7^.DnsDomainInfo.Sid^.SubAuthorityCount <= 15) and
+      (8 + SizeOf(UInt32) * Win7^.DnsDomainInfo.Sid^.SubAuthorityCount <= SizeOf(fDomainSID));
+  end;
+
 begin
-  for BlobId := 0 to ProvisionData.ulcBlobs - 1 do
+  Result := False;
+  Win7 := nil;
+  if (ProvisionData.Version <> 1) or not Assigned(ProvisionData.pBlobs) then
+    Exit;
+  for BlobId := 0 to SizeInt(ProvisionData.ulcBlobs) - 1 do
   begin
     Blob := ProvisionData.pBlobs[BlobId];
     case Blob.ulODJFormat of
       ODJ_WIN7BLOB:
       begin
         Win7 := Blob.pBlob.Win7Blob;
-        /// ODJ_WIN7BLOB
-        MachineDomainName := WideStringToUtf8(Win7^.lpDomain);
-        MachineName := WideStringToUtf8(Win7^.lpMachineName);
-        MachinePassword := WideStringToUtf8(Win7^.lpMachinePassword);
-        Options := Win7^.Options;
-        /// Policy DNS Domain
-        NetbiosDomainName := WideStringToUtf8(Win7^.DnsDomainInfo.Name.Buffer);
-        DnsDomainName := WideStringToUtf8(Win7^.DnsDomainInfo.DnsDomainName.Buffer);
-        DnsForestName := WideStringToUtf8(Win7^.DnsDomainInfo.DnsForestName.Buffer);
-        DomainGUID := Win7^.DnsDomainInfo.DomainGuid;
-        Move(Win7^.DnsDomainInfo.Sid^, fDomainSID, 8 + SizeOf(UInt32) * Win7^.DnsDomainInfo.Sid^.SubAuthorityCount);
-        /// Domain Informations
-        DCName := WideStringToUtf8(Win7^.DcInfo.dc_unc);
-        DCAddress := WideStringToUtf8(Win7^.DcInfo.dc_address);
-        DCAddressType := Win7^.DcInfo.dc_address_type;
-        DCFlags := Win7^.DcInfo.dc_flags;
-        DCSiteName := WideStringToUtf8(Win7^.DcInfo.dc_site_name);
-        DCClientSiteName := WideStringToUtf8(Win7^.DcInfo.client_site_name);
+        if not ValidWin7(Win7) then
+          Exit;
       end;
       OP_PACKAGE:
       begin
         OpPackage := Blob.pBlob.OPPackage.p;
+        if not Assigned(OpPackage) then
+          Exit;
         PackageParts := OpPackage^.WrappedPartCollection.pPackagePartCollection.p;
-        for PartId := 0 to PackageParts^.cParts - 1 do
+        if not Assigned(PackageParts) then
+          Exit;
+        if (PackageParts^.cParts <> 0) and not Assigned(PackageParts^.pParts) then
+          Exit;
+        for PartId := 0 to SizeInt(PackageParts^.cParts) - 1 do
         begin
           Part := PackageParts^.pParts[PartId];
 
-          if IsEqualGuid(Part.PartType, GUID_JOIN_PROVIDER3) then
-            MachineRid := Part.Part.JoinProv3.p^.Rid
-          else if IsEqualGUID(Part.PartType, GUID_POLICY_PROVIDER) then
-            LoadPolicyProvider(Part.Part.PolicyProvider.p);
+          if IsEqualGuid(Part.PartType, GUID_JOIN_PROVIDER) then
+          begin
+            if ValidWin7(Part.Part.Win7Blob) then
+            begin
+              if not Assigned(Win7) then
+                Win7 := Part.Part.Win7Blob;
+            end
+            else if (Part.ulFlags and 1) <> 0 then
+              Exit;
+          end
+          else if IsEqualGuid(Part.PartType, GUID_JOIN_PROVIDER3) then
+          begin
+            if Assigned(Part.Part.JoinProv3.p) then
+              MachineRid := Part.Part.JoinProv3.p^.Rid
+            else if (Part.ulFlags and 1) <> 0 then
+              Exit;
+          end
+          else if IsEqualGuid(Part.PartType, GUID_POLICY_PROVIDER) then
+          begin
+            if Assigned(Part.Part.PolicyProvider.p) then
+              LoadPolicyProvider(Part.Part.PolicyProvider.p)
+            else if (Part.ulFlags and 1) <> 0 then
+              Exit;
+          end
+          else if (Part.ulFlags and 1) <> 0 then
+            Exit;
         end;
       end;
+    else
+      Exit;
     end;
   end;
+  if not Assigned(Win7) then
+    Exit;
+  /// ODJ_WIN7BLOB
+  MachineDomainName := WideStringToUtf8(Win7^.lpDomain);
+  MachineName := WideStringToUtf8(Win7^.lpMachineName);
+  MachinePassword := WideStringToUtf8(Win7^.lpMachinePassword);
+  Options := Win7^.Options;
+  /// Policy DNS Domain
+  NetbiosDomainName := WideStringToUtf8(Win7^.DnsDomainInfo.Name.Buffer);
+  DnsDomainName := WideStringToUtf8(Win7^.DnsDomainInfo.DnsDomainName.Buffer);
+  DnsForestName := WideStringToUtf8(Win7^.DnsDomainInfo.DnsForestName.Buffer);
+  DomainGUID := Win7^.DnsDomainInfo.DomainGuid;
+  FillZero(fDomainSID, SizeOf(fDomainSID));
+  Move(Win7^.DnsDomainInfo.Sid^, fDomainSID, 8 + SizeOf(UInt32) * Win7^.DnsDomainInfo.Sid^.SubAuthorityCount);
+  /// Domain Informations
+  DCName := WideStringToUtf8(Win7^.DcInfo.dc_unc);
+  DCAddress := WideStringToUtf8(Win7^.DcInfo.dc_address);
+  DCAddressType := Win7^.DcInfo.dc_address_type;
+  DCFlags := Win7^.DcInfo.dc_flags;
+  DCSiteName := WideStringToUtf8(Win7^.DcInfo.dc_site_name);
+  DCClientSiteName := WideStringToUtf8(Win7^.DcInfo.client_site_name);
+  Result := True;
 end;
 
 procedure TDJoin.FillProvision(MemCtx: PMemoryContext;
@@ -511,31 +566,34 @@ var
   i, j: Integer;
   GP: TGroupPolicy;
   RegVal: TRegistryValue;
-  ElementList: TOP_POLICY_ELEMENT_LIST;
-  Element: TOP_POLICY_ELEMENT;
+  ElementList: POP_POLICY_ELEMENT_LIST;
+  Element: POP_POLICY_ELEMENT;
 begin
   FillZero(PolicyPart.Extension, SizeOf(PolicyPart.Extension));
   PolicyPart.cElementLists := Length(GroupPolicies);
   PolicyPart.pElementsLists := MemCtx^.GetZeroedMem(PolicyPart.cElementLists, SizeOf(PolicyPart.pElementsLists^));
 
-  for i := 0 to PolicyPart.cElementLists - 1 do
+  for i := 0 to SizeInt(PolicyPart.cElementLists) - 1 do
   begin
     GP := GroupPolicies[i];
-    ElementList := PolicyPart.pElementsLists[i];
-    ElementList.pSource := GP.Name;
-    ElementList.ulRootKeyId := $80000002; // HKEY_LOCAL_MACHINE
-    ElementList.cElements := Length(GP.Values);
-    ElementList.pElements := MemCtx^.GetZeroedMem(ElementList.cElements, SizeOf(ElementList.pElements^));
-    for j := 0 to ElementList.cElements - 1 do
+    ElementList := @PolicyPart.pElementsLists[i];
+    ElementList^.pSource := GP.Name;
+    ElementList^.ulRootKeyId := $80000002; // HKEY_LOCAL_MACHINE
+    ElementList^.cElements := Length(GP.Values);
+    ElementList^.pElements := MemCtx^.GetZeroedMem(ElementList^.cElements, SizeOf(ElementList^.pElements^));
+    for j := 0 to SizeInt(ElementList^.cElements) - 1 do
     begin
       RegVal := GP.Values[j];
-      Element := ElementList.pElements[j];
-      Element.pKeyPath := RegVal.Key;
-      Element.pValueName := RegVal.ValueName;
-      Element.ulValueType := RegVal.ValueType;
-      Element.cbValueData := RegVal.ValueSize;
-      Element.pValueData := MemCtx^.GetMem(Element.cbValueData);
-      Move(RegVal.Value[1], Element.pValueData^, Element.cbValueData);
+      Element := @ElementList^.pElements[j];
+      Element^.pKeyPath := RegVal.Key;
+      Element^.pValueName := RegVal.ValueName;
+      Element^.ulValueType := RegVal.ValueType;
+      Element^.cbValueData := RegVal.ValueSize;
+      if Element^.cbValueData <> Length(RegVal.Value) then
+        raise Exception.Create('Inconsistent GPO data size');
+      Element^.pValueData := MemCtx^.GetMem(Element^.cbValueData);
+      if Element^.cbValueData > 0 then
+        Move(RegVal.Value[1], Element^.pValueData^, Element^.cbValueData);
     end;
   end;
 end;
@@ -545,11 +603,11 @@ var
   i, j: Integer;
 begin
   SetLength(fGroupPolicies, Provider^.cElementLists);
-  for i := 0 to Provider^.cElementLists - 1 do
+  for i := 0 to SizeInt(Provider^.cElementLists) - 1 do
   begin
     GroupPolicies[i].Name := Provider^.pElementsLists[i].pSource;
     SetLength(GroupPolicies[i].Values, Provider^.pElementsLists[i].cElements);
-    for j := 0 to Provider^.pElementsLists[i].cElements - 1 do
+    for j := 0 to SizeInt(Provider^.pElementsLists[i].cElements) - 1 do
     begin
       GroupPolicies[i].Values[j].Key := Provider^.pElementsLists[i].pElements[j].pKeyPath;
       GroupPolicies[i].Values[j].ValueName := Provider^.pElementsLists[i].pElements[j].pValueName;
@@ -557,7 +615,8 @@ begin
       GroupPolicies[i].Values[j].ValueSize := Provider^.pElementsLists[i].pElements[j].cbValueData;
 
       SetLength(GroupPolicies[i].Values[j].Value, GroupPolicies[i].Values[j].ValueSize);
-      Move(Provider^.pElementsLists[i].pElements[j].pValueData^, GroupPolicies[i].Values[j].Value[1], GroupPolicies[i].Values[j].ValueSize);
+      if GroupPolicies[i].Values[j].ValueSize > 0 then
+        Move(Provider^.pElementsLists[i].pElements[j].pValueData^, GroupPolicies[i].Values[j].Value[1], GroupPolicies[i].Values[j].ValueSize);
     end;
   end;
 end;
@@ -738,7 +797,10 @@ begin
   try
     try
       TODJ_PROVISION_DATA_serialized_ptr.NDRUnpack(NdrCtx, ProvData);
+      NdrCtx.RequireBlockEnd;
 
+      if not Assigned(ProvData.p) then
+        Exit(False);
       Result := DJoin.LoadFromProvisionData(ProvData.p^);
     except
       Result := False;
@@ -761,9 +823,17 @@ var
   Base64: RawUtf8;
   Binary: RawByteString;
 begin
-  // Starts at 2 because of the BOM, and remove 2 because of BOM and null bytes at the end
   if Unicode then
-    Base64 := RawUnicodeToUtf8(@FileContent[3], Length(FileContent) div 2 - 2)
+  begin
+    if (Length(FileContent) < 4) or (Length(FileContent) mod 2 <> 0) or
+       (Copy(FileContent, 1, 2) <> #$ff#$fe) then
+      Exit(False);
+    // Strip the BOM and the optional UTF-16 terminating null.
+    if Copy(FileContent, Length(FileContent) - 1, 2) = #0#0 then
+      Base64 := RawUnicodeToUtf8(@FileContent[3], Length(FileContent) div 2 - 2)
+    else
+      Base64 := RawUnicodeToUtf8(@FileContent[3], Length(FileContent) div 2 - 1);
+  end
   else
     Base64 := FileContent;
   Binary := Base64toBin(Base64);
