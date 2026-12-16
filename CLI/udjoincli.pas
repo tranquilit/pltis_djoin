@@ -142,18 +142,25 @@ begin
 end;
 
 procedure TDJoinCLI.Dump;
+var
+  Loaded: Boolean;
 begin
   with TDJoin.Create do
   try
     if Settings.Dump.Base64 <> '' then
     begin
       if FileExists(Settings.Dump.Base64) then
-        LoadFromFile(Settings.Dump.Base64, Settings.Unicode)
+        Loaded := LoadFromFile(Settings.Dump.Base64, Settings.Unicode)
       else
-        LoadFromFileContent(Settings.Dump.Base64, False);
+        Loaded := LoadFromFileContent(Settings.Dump.Base64, False);
     end
     else
-      LoadFromBinary(StringFromFile(Settings.Dump.BlobFile));
+      Loaded := LoadFromBinary(StringFromFile(Settings.Dump.BlobFile));
+    if not Loaded then
+    begin
+      Error('Unable to parse djoin blob');
+      Exit;
+    end;
     WriteLn(FormatUtf8('Parsed djoin blob from %:', [Settings.Dump.Base64]));
     DumpToConsole;
   finally

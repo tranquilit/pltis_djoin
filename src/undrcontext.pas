@@ -81,15 +81,20 @@ type
   public
     constructor Create(Buf: RawByteString; BufLen: SizeInt; MemoryContext: PMemoryContext);
 
+    procedure RequireBytes(Count: SizeUInt; ItemSize: SizeUInt = 1);
+    function BeginBlock(Size: SizeUInt): SizeInt;
+    procedure RequireBlockEnd(MaxPadding: SizeInt = 0);
+    procedure EndBlock(PreviousLimit: SizeInt);
     function Unpack(Size: SizeInt): Pointer;
     procedure UnpackAlign(Size: SizeInt);
     function UnpackHeader: TNDRPrivateHeader;
     function UnpackUInt32: UInt32;
     function UnpackUInt16: UInt16;
-    function UnpackPtr: Pointer;
+    function UnpackPtr(Count: UInt32 = 0): Pointer;
+    function UnpackCount(Expected: UInt32; ItemSize: SizeUInt = 1): UInt32;
     function UnpackGuid: TGuid;
     function UnpackSidPtr: PSid;
-    function UnpackWideStr: WideString;
+    function UnpackWideStr(Present: Boolean = True): WideString;
 
     property MemoryContext: PMemoryContext read fMemoryContext;
   end;
@@ -112,7 +117,7 @@ type
     procedure PackPtr(Value: Pointer);
     procedure PackGuid(Value: TGuid);
     procedure PackSidPtr(Value: PSid);
-    procedure PackWideStr(Value: WideString);
+    procedure PackWideStr(Value: WideString; Present: Boolean = True);
   end;
 
   { TNDRCustomType }
@@ -137,7 +142,7 @@ type
   end;
 
   function NDRSidPtrSize(Sid: PSid): SizeUInt;
-  function NDRWideStrSize(WideStr: WideString): SizeUInt;
+  function NDRWideStrSize(WideStr: WideString; Present: Boolean = True): SizeUInt;
 
 implementation
 
@@ -147,7 +152,6 @@ uses
   mormot.core.unicode;
 
 const
-  EXPECTED_COMMON_HEADER : Int64 = $cccccccc00081001;
   COMMON_HEADER_FILLER : UInt32 = $CCCCCCCC;
   PRIVATE_HEADER_FILLER: UInt32 = 0;
 
@@ -158,11 +162,16 @@ begin
   Result := 8 + Sizeof(UInt32) * Sid^.SubAuthorityCount;
 end;
 
-function NDRWideStrSize(WideStr: WideString): SizeUInt;
+function NDRWideStrSize(WideStr: WideString; Present: Boolean): SizeUInt;
 var
   SLen: PtrInt;
 begin
-  SLen := StrLenW(PWideChar(@WideStr[1])) + 1;
+  if not Present then
+    Exit(0);
+  if WideStr = '' then
+    SLen := 1
+  else
+    SLen := StrLenW(PWideChar(WideStr)) + 1;
   Result := SizeOf(UInt32) * 3 + (SLen + (SLen mod 2))* 2;
 end;
 
@@ -175,6 +184,10 @@ end;
 
 function TMemoryContext.GetMem(NbItem: SizeUInt; ItemSize: SizeUint): Pointer;
 begin
+  if (NbItem = 0) or (ItemSize = 0) then
+    Exit(nil);
+  if NbItem > SizeUInt(High(SizeInt)) div ItemSize then
+    raise Exception.Create('Invalid NDR allocation size');
   SetLength(fMemory, ItemCount + 1);
   setLength(fMemory[ItemCount - 1], NbItem * ItemSize);
   Result := @fMemory[ItemCount - 1][1];
@@ -184,7 +197,8 @@ function TMemoryContext.GetZeroedMem(NbItem: SizeUInt; ItemSize: SizeUint
   ): Pointer;
 begin
   Result := GetMem(NbItem, ItemSize);
-  FillZero(Result^, NbItem * ItemSize);
+  if Assigned(Result) then
+    FillZero(Result^, NbItem * ItemSize);
 end;
 
 procedure TMemoryContext.Clear;
@@ -196,6 +210,8 @@ end;
 
 constructor TNDRContext.Create(Buf: RawByteString; BufLen: SizeInt);
 begin
+  if (BufLen < 0) or (BufLen > Length(Buf)) then
+    raise Exception.Create('Invalid NDR buffer length');
   Buffer := Buf;
   BufferLength := BufLen;
   Current := 0;
@@ -223,23 +239,53 @@ end;
 function TNDRUnpackContext.UnpackHeader: TNDRPrivateHeader;
 begin
   Result := PNDRPrivateHeader(Unpack(SizeOf(Result)))^;
-  if not  ((Result.CommonHeader.Header = EXPECTED_COMMON_HEADER) and
-           (Result.PrivateHeader.ObjectBufferLength <= BufferLength - sizeof(Result)) and
-           (Result.PrivateHeader.Filler = PRIVATE_HEADER_FILLER)) then
+  if (Result.CommonHeader.Version <> 1) or
+     (Result.CommonHeader.Endianness <> $10) or
+     (Result.CommonHeader.Length <> 8) or
+     (Result.PrivateHeader.ObjectBufferLength mod 8 <> 0) then
     raise Exception.CreateFmt('Invalid Custom NDR Header at 0x%x', [Current - SizeOf(Result)]);
+  RequireBytes(Result.PrivateHeader.ObjectBufferLength);
+end;
+
+procedure TNDRUnpackContext.RequireBytes(Count: SizeUInt; ItemSize: SizeUInt);
+begin
+  if (Current < 0) or (Current > BufferLength) or (ItemSize = 0) then
+    raise Exception.Create('NDR context out of bounds');
+  if Count > SizeUInt(BufferLength - Current) div ItemSize then
+    raise Exception.Create('NDR context out of bounds');
+end;
+
+function TNDRUnpackContext.BeginBlock(Size: SizeUInt): SizeInt;
+begin
+  RequireBytes(Size);
+  Result := BufferLength;
+  BufferLength := Current + SizeInt(Size);
+end;
+
+procedure TNDRUnpackContext.RequireBlockEnd(MaxPadding: SizeInt);
+begin
+  if (Current > BufferLength) or (BufferLength - Current > MaxPadding) then
+    raise Exception.Create('Unexpected bytes in NDR block');
+end;
+
+procedure TNDRUnpackContext.EndBlock(PreviousLimit: SizeInt);
+begin
+  Current := BufferLength;
+  BufferLength := PreviousLimit;
 end;
 
 function TNDRUnpackContext.Unpack(Size: SizeInt): Pointer;
 begin
+  if Size < 0 then
+    raise Exception.Create('Invalid NDR size');
+  RequireBytes(SizeUInt(Size));
   Result := CurrentPtr;
   Inc(Current, Size);
-  if Current > BufferLength then
-    raise Exception.Create('NDR context out of bounds');
 end;
 
 procedure TNDRUnpackContext.UnpackAlign(Size: SizeInt);
 begin
-  Current := (Current + Size - 1) and (not (Size - 1));
+  Unpack((Size - (Current mod Size)) mod Size);
 end;
 
 function TNDRUnpackContext.UnpackUInt32: UInt32;
@@ -252,11 +298,20 @@ begin
  Result := PUInt16(Unpack(SizeOf(UInt16)))^;
 end;
 
-function TNDRUnpackContext.UnpackPtr: Pointer;
+function TNDRUnpackContext.UnpackPtr(Count: UInt32): Pointer;
 begin
-  /// Pointers value must not be used as pointer
-  // The only test must be whether they are nil or not
+  // Wire pointer values indicate presence, not a memory address.
   Result := Pointer(UnpackUInt32);
+  if (Count <> 0) and not Assigned(Result) then
+    raise Exception.Create('Missing NDR referent');
+end;
+
+function TNDRUnpackContext.UnpackCount(Expected: UInt32; ItemSize: SizeUInt): UInt32;
+begin
+  Result := UnpackUInt32;
+  if Result <> Expected then
+    raise Exception.Create('Inconsistent NDR array count');
+  RequireBytes(Result, ItemSize);
 end;
 
 function TNDRUnpackContext.UnpackGuid: TGuid;
@@ -267,27 +322,39 @@ end;
 function TNDRUnpackContext.UnpackSidPtr: PSid;
 var
   NbAuth, Len: UInt32;
+  WireSid: PSid;
 begin
   NbAuth := UnpackUInt32;
+  if NbAuth > 15 then
+    raise Exception.Create('Invalid SID sub-authority count');
   Len := 8 + Sizeof(UInt32) * NbAuth;
+  WireSid := PSid(Unpack(Len));
+  if (PByte(WireSid)^ <> 1) or (WireSid^.SubAuthorityCount <> NbAuth) then
+    raise Exception.Create('Invalid SID');
   Result := MemoryContext^.GetMem(Len);
-  Move(PSid(Unpack(Len))^, Result^, Len);
+  Move(WireSid^, Result^, Len);
 end;
 
-function TNDRUnpackContext.UnpackWideStr: WideString;
+function TNDRUnpackContext.UnpackWideStr(Present: Boolean): WideString;
 var
-  Len: UInt32;
+  MaxLen, Offset, Len: UInt32;
+  Data: PWideChar;
 begin
-  // Length
-  UnpackUInt32;
-  // Always 0
-  UnpackUInt32;
-  // MaxLength
+  if not Present then
+    Exit('');
+  MaxLen := UnpackUInt32;
+  Offset := UnpackUInt32;
   Len := UnpackUInt32;
-  Len := Len + (Len mod 2);
-
-  SetLength(Result, Len);
-  Move(PWideChar(Unpack(Len * 2))^, Result[1], Len * 2);
+  if (Offset <> 0) or (Len = 0) or (Len > MaxLen) then
+    raise Exception.Create('Invalid NDR string length');
+  RequireBytes(Len, SizeOf(WideChar));
+  Data := PWideChar(Unpack(SizeInt(Len) * SizeOf(WideChar)));
+  if Data[Len - 1] <> #0 then
+    raise Exception.Create('Unterminated NDR string');
+  SetLength(Result, Len - 1);
+  if Len > 1 then
+    Move(Data^, Result[1], SizeInt(Len - 1) * SizeOf(WideChar));
+  UnpackAlign(4);
 end;
 
 { TNDRPackContext }
@@ -362,21 +429,32 @@ procedure TNDRPackContext.PackSidPtr(Value: PSid);
 var
   Len: UInt32;
 begin
+  if not Assigned(Value) then
+    raise Exception.Create('Missing SID');
+  if (PByte(Value)^ <> 1) or (Value^.SubAuthorityCount > 15) then
+    raise Exception.Create('Invalid SID');
   Len := 8 + Sizeof(UInt32) * Value^.SubAuthorityCount;
   PackUInt32(Value^.SubAuthorityCount);
   Pack(Value, Len);
 end;
 
-procedure TNDRPackContext.PackWideStr(Value: WideString);
+procedure TNDRPackContext.PackWideStr(Value: WideString; Present: Boolean);
 var
   StringLength: PtrInt;
 begin
-  StringLength := StrLenW(PWideChar(@Value[1])) + 1;
+  if not Present then
+    Exit;
+  if Value = '' then
+    StringLength := 1
+  else
+    StringLength := StrLenW(PWideChar(Value)) + 1;
 
   PackUInt32(StringLength);
   PackUInt32(0);
   PackUInt32(StringLength);
-  Pack(@Value[1], StringLength * 2);
+  if StringLength > 1 then
+    Pack(@Value[1], (StringLength - 1) * 2);
+  PackUInt16(0);
   if (StringLength mod 2) > 0 then
     PackUInt16(0);
 end;
@@ -385,29 +463,40 @@ end;
 
 class procedure TNDRCustomType.NDRUnpack(Ctx: TNDRUnpackContext;
   var Data: NDRType; NDRFormat: UInt32);
+var
+  Header: TNDRPrivateHeader;
+  PreviousLimit: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
-    Ctx.UnpackHeader;
-    // Object pointer
-    Data.NDRUnpack(Ctx, NDR_ScalarBuffer);
+    Header := Ctx.UnpackHeader;
+    PreviousLimit := Ctx.BeginBlock(Header.PrivateHeader.ObjectBufferLength);
+    try
+      Data.NDRUnpack(Ctx, NDR_ScalarBuffer);
+      Ctx.RequireBlockEnd(7); // Only final NDR padding may remain.
+    finally
+      Ctx.EndBlock(PreviousLimit);
+    end;
   end;
 end;
 
 class procedure TNDRCustomType.NDRPack(Ctx: TNDRPackContext; var Data: NDRType;
   NDRFormat: UInt32);
 var
-  PreviousPtrCount, DataSize, PaddingBytes: SizeInt;
+  PreviousPtrCount, DataSize, PaddingBytes, StartOffset: SizeInt;
 begin
   if (NDRFormat and NDR_Scalar) > 0 then
   begin
     DataSize := Data.NDRSize(NDR_ScalarBuffer);
-    PaddingBytes := DataSize mod 8;
+    PaddingBytes := (8 - (DataSize mod 8)) mod 8;
     Inc(DataSize, PaddingBytes);
     Ctx.PackHeader(DataSize);
     PreviousPtrCount := Ctx.PointerCount;
     Ctx.PointerCount := 0;
+    StartOffset := Ctx.BufferLength;
     Data.NDRPack(Ctx, NDR_ScalarBuffer);
+    if Ctx.BufferLength - StartOffset <> DataSize - PaddingBytes then
+      raise Exception.Create('Inconsistent NDR packed size');
     Ctx.Padd(PaddingBytes); // Align on 0x8
     Ctx.PointerCount := PreviousPtrCount;
   end;
@@ -422,7 +511,7 @@ begin
   begin
     Inc(Result, SizeOf(TNDRPrivateHeader));
     Inc(Result, Data.NDRSize(NDR_ScalarBuffer));
-    Inc(Result, Result mod 8); // Align on 0x8
+    Inc(Result, (8 - (Result mod 8)) mod 8); // Align on 0x8
   end;
 end;
 
